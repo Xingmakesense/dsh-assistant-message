@@ -99,10 +99,10 @@ const clearQueue = async (session) => {
 };
 const turnStart = (session, turn, time) => sessionHandler({ id: session }, { type: 'turn/start', time, data: { turn } });
 const turnEnd = (session, turn) => sessionHandler({ id: session }, { type: 'turn/end', time: now, data: { turn } });
-const consume = async (sessionOrAgent) => {
+const consume = async (sessionOrAgent, options) => {
   currentAgent = typeof sessionOrAgent === 'string' ? { id: sessionOrAgent } : sessionOrAgent;
   let nextCalled = 0;
-  const ret = streamHandler({}, () => { nextCalled += 1; return 'PROVIDER'; });
+  const ret = streamHandler(options || {}, () => { nextCalled += 1; return 'PROVIDER'; });
   if (ret === 'PROVIDER') return { provider: true, nextCalled, text: null };
   let text = '';
   for await (const chunk of ret) {
@@ -169,6 +169,35 @@ await post('sess-H', 'h1');
 check('the initiator session id wins over the agent id',
   (await consume({ id: 'agent-x', session: { id: 'sess-H' } })).text === 'h1');
 check('an agent without a session id never consumes', (await consume({ id: '' })).provider === true);
+
+/* auxiliary calls carry `purpose`; a title/compaction call must never take an
+   entry, even when the turn is over and the async context still names the agent */
+now += 1000;
+turnStart('sess-I', 1, now);
+await post('sess-I', 'i1');
+await post('sess-I', 'i2');
+turnEnd('sess-I', 1);
+const titleCall = await consume({ id: 'sess-I' }, { purpose: 'session-title', sessionId: 'sess-I' });
+check('a session-title call passes through', titleCall.provider === true);
+check('a session-title call takes nothing',
+  JSON.stringify(await getTexts('sess-I')) === JSON.stringify(['i1', 'i2']));
+const compactionCall = await consume({ id: 'sess-I' }, { purpose: 'compaction', sessionId: 'sess-I' });
+check('a compaction call passes through', compactionCall.provider === true);
+check('a compaction call takes nothing',
+  JSON.stringify(await getTexts('sess-I')) === JSON.stringify(['i1', 'i2']));
+const reviewCall = await consume({ id: 'sess-I' }, { purpose: 'auto-review', sessionId: 'sess-I' });
+check('an auto-review call passes through', reviewCall.provider === true);
+check('an auto-review call takes nothing',
+  JSON.stringify(await getTexts('sess-I')) === JSON.stringify(['i1', 'i2']));
+
+/* the request's own sessionId resolves the queue without an initiator */
+now += 1000;
+turnStart('sess-J', 1, now);
+await post('sess-J', 'j1');
+check('the request sessionId alone is enough',
+  (await consume(undefined, { sessionId: 'sess-J' })).text === 'j1');
+check('a request naming another session takes nothing',
+  (await consume(undefined, { sessionId: 'sess-Z' })).provider === true);
 
 Date.now = realNow;
 

@@ -66,6 +66,31 @@ drops the entry), so:
 - the claim is spent even when the queue was empty, so a retry cannot take a
   text the operator staged afterwards.
 
+### Which calls may consume
+
+Only the agent's own turn call may take an entry. Three other kinds of model
+call cross the same `llm/stream` waterfall — session titles, context
+compaction and auto-review — and every one of them sets a `purpose` string on
+the request (`'session-title'`, `'compaction'`, `'auto-review'`). The main
+agent step builds its request as `{ ...config, messages, toolHistory, tools?,
+sessionId, signal }` with **no `purpose`**, so the hook refuses any call that
+carries one:
+
+```js
+if (typeof options?.purpose === 'string' && options.purpose.length > 0) return next();
+```
+
+This is a deny-by-default rule, not a list of known auxiliary purposes: a new
+auxiliary call added by a future DSH release is excluded automatically. The
+cost of the rule is that a future main-loop call that *does* set a `purpose`
+would stop consuming entries — the queue would then only grow, which is
+visible on the page rather than silent.
+
+The Session is resolved from the request's own `sessionId` first (both the
+main step and compaction set it) and only then from
+`agents.currentInitiator()`, so a call made outside the agent's async context
+still lands on the right queue.
+
 Without turn events (a plugin reload in the middle of a turn, a future DSH that
 renames them) the hook degrades to the older one-entry-per-model-call behavior:
 the feature keeps working, the protection does not. A model call outside any
@@ -90,7 +115,7 @@ these are the consequences:
 | A turn answered from the queue | No provider call happens, so no `agent/request-error` exists and auto-continue never fires for that turn. Expected, but it looks like auto-continue is broken on those turns. |
 | Text queued during a retry window | **Fixed by turn-scoped consumption** (see above): only the first call of a turn can claim an entry, so the retry passes through. Before that rule, a turn whose first call found an empty queue could take a text staged during `delayMs x maxAttempts`. |
 | More than one model call in one turn | Every extra call (a retry, a future verification step, a rejected synthetic stream) consumes another entry, so one user message can burn several. |
-| Auxiliary model calls (title, compaction) | Not measured. If such a call reaches `llm/stream` with the Session agent as initiator, it would consume an entry. |
+| Auxiliary model calls (title, compaction, auto-review) | **Handled** — see *Which calls may consume* below: such a call sets `purpose` and is passed straight through. |
 
 Workarounds, best first:
 

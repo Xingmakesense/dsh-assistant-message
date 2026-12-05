@@ -4,7 +4,11 @@
   "type": "module",
   "description": "Stage the assistant's next reply: it answers with your text as an ordinary native AI message.",
   "license": "MIT",
-  "author": "xcm1145",
+  "author": {
+    "name": "Xingmakesense",
+    "email": "jxing1003@gmail.com",
+    "url": "https://github.com/Xingmakesense"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Xingmakesense/dsh-assistant-message.git"

@@ -196,10 +196,18 @@ function apply(ctx) {
   ctx.effect(
     () =>
       ctx.on('llm/stream', function (options, next) {
-        const agent = ctx.agents.currentInitiator();
-        if (agent === undefined) return next();
-        const sessionId = sessionIdOf(agent);
-        if (sessionId === undefined) return next();
+        // Auxiliary calls (session-title, compaction, auto-review, …) set
+        // `purpose`; the main agent step never does. Letting one of them reach
+        // the queue would swallow a staged text into a title or a summary.
+        if (typeof options?.purpose === 'string' && options.purpose.length > 0) return next();
+
+        // The request names its Session; the async-context initiator is only a
+        // fallback for calls that leave it unset.
+        const requested = options?.sessionId;
+        const sessionId = typeof requested === 'string' && requested.length > 0
+          ? requested
+          : sessionIdOf(ctx.agents.currentInitiator());
+        if (sessionId === undefined || sessionId.length === 0) return next();
 
         // One claim per turn: a provider retry, or any later step of the same
         // turn, must not consume another staged text.

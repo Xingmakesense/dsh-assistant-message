@@ -76,7 +76,8 @@ already consumed an entry.
   and only if it was staged before that turn began. Queue while the assistant is
   still working and it waits for your next message instead of cutting the running
   turn short; provider retries (`dsh-cockpit` auto-continue) never take a second
-  entry. See `docs/DETAIL.md` for the exact rule and its fallbacks.
+  entry. Session titles, context compaction and auto-review never take an entry
+  either. See `docs/DETAIL.md` for the exact rule and its fallbacks.
 - **No reasoning.** Because the provider is not called, that turn shows no
   thinking. If you need a real thought process with a replaced answer, that is a
   different (and token-costing) mode this version does not implement.
@@ -98,4 +99,6 @@ Client. Host changes need a `dsh web` restart; the Client half is served fresh.
 
 ## License
 
-MIT
+MIT — Copyright (c) 2026 Xingmakesense. Portions are derived from
+[xcm1145/dsh-ai-voice](https://github.com/xcm1145/dsh-ai-voice), whose
+copyright notice is kept in `LICENSE`.

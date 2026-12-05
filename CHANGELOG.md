@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Auxiliary model calls no longer take entries.** Session-title, compaction
+  and auto-review calls all cross `llm/stream` and all set a request `purpose`;
+  the hook now refuses any call that carries one, so a staged text can no
+  longer be swallowed into a session title or a compaction summary. The Session
+  is also resolved from the request's own `sessionId` before falling back to
+  the async-context initiator.
+- **Author is now Xingmakesense.** `package.json` and `LICENSE` carry the new
+  copyright holder; the upstream `xcm1145/dsh-ai-voice` notice is retained in
+  `LICENSE` as MIT requires.
 - **Turn-scoped queue consumption.** A queued text is claimed by a turn's first
   model call and only when it was staged before that turn started, so a provider
   retry (`dsh-cockpit` auto-continue) or a later step of the same turn no longer
