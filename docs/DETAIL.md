@@ -1,4 +1,4 @@
-# Speak as the assistant
+# Assistant Message
 
 Lets the operator write the assistant's next reply.
 

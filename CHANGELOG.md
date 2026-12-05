@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-05
 
+- **Documentation rewritten in both languages.** `README.md` is plain English and
+  `README.zh-CN.md` is plain Chinese; both cover the mechanism, the consumption
+  rules, the auto-continue interaction and the known limitations.
 - **Auxiliary model calls no longer take entries.** Session-title, compaction
   and auto-review calls all cross `llm/stream` and all set a request `purpose`;
   the hook now refuses any call that carries one, so a staged text can no

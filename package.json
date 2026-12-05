@@ -1,6 +1,6 @@
 {
   "name": "dsh-assistant-message",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Stage the assistant's next reply: it answers with your text as an ordinary native AI message.",
   "license": "MIT",
@@ -43,6 +43,7 @@
     "scripts/verify.mjs",
     "icon.svg",
     "README.md",
+    "README.zh-CN.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
