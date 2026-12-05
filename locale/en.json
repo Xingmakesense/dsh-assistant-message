@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Speak as the assistant",
+    "description": "Stage the assistant's next reply: send any message and it answers with your text, with a native render and native model history.",
+    "detail": "docs/DETAIL.md"
+  }
+}

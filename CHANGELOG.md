@@ -1,0 +1,38 @@
+# Changelog
+
+## Unreleased
+
+- **Turn-scoped queue consumption.** A queued text is claimed by a turn's first
+  model call and only when it was staged before that turn started, so a provider
+  retry (`dsh-cockpit` auto-continue) or a later step of the same turn no longer
+  consumes an entry, and text staged mid-turn waits for the next message instead
+  of interrupting the work in progress.
+- **Renamed to `dsh-assistant-message`.** The package name, client module id,
+  route (`/api/local/assistant-message/pending`) and sidebar tab id follow the new
+  name. It lives at `https://github.com/Xingmakesense/dsh-assistant-message`, so
+  the install spec is `github:Xingmakesense/dsh-assistant-message`.
+- **Queue several replies.** The page keeps a FIFO queue per conversation: every
+  message you send consumes the head entry and the rest answer the following
+  turns. Rows can be removed one at a time, the queue can be cleared, and each
+  entry expires 10 minutes after it was staged.
+- The entry moved from the composer tool row into a **Better Sidebar** page,
+  titled **助手消息** / **Assistant Message** (`ctx.betterSidebar.registerTab`,
+  id `assistant-message`, `single: true`). The reply mechanics — synthetic `llm/stream`,
+  no provider call, native `assistant/message` — are unchanged.
+- The page requires `dsh-better-sidebar`; without it the Client half stays
+  inactive instead of showing the old composer row.
+- The route contract follows the queue: `GET`/`DELETE` take `?sessionId=`,
+  `DELETE` accepts `?index=` for a single entry, and responses carry `queue`
+  instead of `pending`.
+
+## 1.0.0
+
+First release.
+
+- Stage the assistant's next reply from the composer tool row.
+- The staged text answers that turn's model stream, so the reply is recorded by
+  the agent as an ordinary `assistant/message` — native shape, native render,
+  native history.
+- No provider call for the replaced turn, so it costs no tokens.
+- Staged text is bound to one Session, expires after 10 minutes, and can be
+  cleared from the badge.

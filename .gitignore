@@ -1,0 +1,23 @@
+# dependencies
+node_modules/
+.pnpm-store/
+vendor/
+
+# build / temp output
+dist/
+build/
+out/
+coverage/
+tmp/
+.tmp/
+
+# logs and local junk
+*.log
+.DS_Store
+Thumbs.db
+
+# archives and env
+*.tgz
+*.zip
+.env
+.env.*

@@ -1,0 +1,57 @@
+{
+  "name": "dsh-assistant-message",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Stage the assistant's next reply: it answers with your text as an ordinary native AI message.",
+  "license": "MIT",
+  "author": "xcm1145",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Xingmakesense/dsh-assistant-message.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Xingmakesense/dsh-assistant-message/issues"
+  },
+  "homepage": "https://github.com/Xingmakesense/dsh-assistant-message#readme",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "assistant",
+    "prompt-injection",
+    "red-team"
+  ],
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "scripts/verify.mjs",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

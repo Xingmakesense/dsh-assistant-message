@@ -1,0 +1,3 @@
+- insert:
+    - id: assistant-message
+      name: dsh-assistant-message
