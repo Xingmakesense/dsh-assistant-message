@@ -29,12 +29,20 @@ agent loop ──► llm/stream ──► 你排的句子（不调用 provider�
 | **思考** | 这一轮也没有思考过程——模型本身没有运行。 |
 | **安全** | 不在正常事件流之外写任何东西，因此对话不可能被写坏。 |
 
-## 前置条件
+## 前置条件与兼容性
 
-- 需要 DSH 的 `betterSidebar` 客户端服务——页面注册在
-  [Better Sidebar](https://github.com/omdsh-dev/DSH-better-sidebar) 的 tab 注册表里。
-- 没装 Better Sidebar 时，Client 半边**不会激活**（没有可注册的注册表），但 Host 半边照常工作：
+- 已针对 **DSH 0.3.0-rc.2** 与 **Better Sidebar 0.35.1**（`dsh-better-sidebar`）核对。
+  Host 使用 0.3.0-rc.2 的 `connection.fetch.register`、`agents.currentInitiator()`、
+  `llm/stream` 与 `session/event` 接口；Client 使用共享的 **React 19** 浏览器模块表，
+  以及 Better Sidebar 的 `registerTab` API。
+- 页面注册在
+  [Better Sidebar](https://github.com/omdsh-dev/DSH-better-sidebar) 的 tab 注册表里。没装
+  Better Sidebar 时，Client 半边**不会激活**（没有可注册的注册表），但 Host 半边照常工作：
   暂存路由与流替换都与界面无关。
+- 本包**没有声明 DSH 版本门禁**：既没有 `engines.dsh`，也没有 `@deepseek-ai/dsh*` 的
+  `peerDependencies` 范围。DSH 的兼容性检查不会因版本拒绝本包；但只在 0.3.0-rc.2 上
+  实测过。后续 DSH 可能改变这些 Host 或 Better Sidebar 的接口，请不要把“能安装”当作
+  “已经兼容”的保证。
 
 ## 安装
 
@@ -99,12 +107,22 @@ Client 半边即时生效。
 ```bash
 node --check index.js
 node --check client.js
-node scripts/verify.mjs
+npm test
 ```
 
-`scripts/verify.mjs` 是零依赖的可复现验证，覆盖：身份一致性（包名／bundle patch／模块 id／tab id／路由）、
-队列与回合级消费行为、`purpose` 闸门、以及 Client 的注册与渲染契约；
-只有在能解析到 `react` 时才会跑真实 React 渲染那一条，否则跳过。
+`npm test` 运行零依赖的可复现验证 `scripts/verify.mjs`，覆盖：身份一致性（包名／bundle
+patch／模块 id／tab id／路由）、队列与回合级消费行为、`purpose` 闸门、以及 Client 的注册与
+渲染契约；只有在能解析到 `react` 时才会跑真实 React 渲染那一条，否则跳过。本版用
+React 19.3.1 实跑过该条检查。
+
+如已安装 DSH 0.3.0-rc.2，可选集成检查会从 DSH 包内加载真实的 Cordis、Connection 与兼容性
+代码（不会触碰任何 profile）：
+
+```bash
+ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/verify-dsh.mjs
+```
+
+如果可执行文件路径无法定位到 DSH 自带包，可传 `--dsh-packages <.../@deepseek-ai>`。
 
 ```text
 index.js             Host 半边：暂存路由 + llm/stream 替换
@@ -112,6 +130,7 @@ client.js            Client 半边：Better Sidebar 页面
 cordis.patch.yml     挂载插件的 bundle patch
 docs/DETAIL.md       设计细节、消费规则、注意事项
 scripts/verify.mjs   零依赖验证脚本
+scripts/verify-dsh.mjs  可选的 DSH 真实契约检查
 locale/*.json        插件市场元数据
 ```
 

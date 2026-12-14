@@ -48,6 +48,13 @@ check('host plugin / patch row / sidebar tab share one id',
   JSON.stringify(ids));
 check('both halves use the same route', ids.clientRoute === ids.hostRoute, JSON.stringify(ids));
 check('package declares the bundle patch', pkg.dsh && pkg.dsh.bundle && pkg.dsh.bundle.patch === './cordis.patch.yml');
+check('package declares no DSH version gate',
+  pkg.engines?.dsh === undefined
+  && !Object.entries(pkg.peerDependencies || {}).some(([name]) =>
+    name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')));
+check('package declares the web client module',
+  pkg.dsh?.client?.platform === 'web' && Array.isArray(pkg.dsh.client.inject)
+  && pkg.dsh.client.inject.every((name) => typeof name === 'string') && pkg.exports?.['./client'] !== undefined);
 
 /* ------------------------------------------------------------------ */
 /* 2. host: queue + turn-scoped consumption                            */
@@ -65,6 +72,8 @@ host.apply({
 const streamHandler = handlers.get('llm/stream');
 const sessionHandler = handlers.get('session/event');
 check('host registers the staging route', route !== undefined && route.methods.indexOf('POST') !== -1);
+check('host registers only Fetch methods DSH 0.3.0-rc.2 declares',
+  JSON.stringify(route.methods) === JSON.stringify(['GET', 'HEAD', 'POST']));
 check('host registers the reply replacement', typeof streamHandler === 'function');
 check('host registers turn tracking', typeof sessionHandler === 'function');
 
@@ -87,14 +96,19 @@ const getTexts = async (session) => {
   return (body.queue || []).map((item) => item.text);
 };
 const removeIndex = async (session, index) => {
-  const res = await route.fetch(new Request(
-    base + '?sessionId=' + encodeURIComponent(session) + '&index=' + index,
-    { method: 'DELETE' },
-  ));
+  const res = await route.fetch(new Request(base, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: session, action: 'remove', index }),
+  }));
   return res.json();
 };
 const clearQueue = async (session) => {
-  const res = await route.fetch(new Request(base + '?sessionId=' + encodeURIComponent(session), { method: 'DELETE' }));
+  const res = await route.fetch(new Request(base, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: session, action: 'clear' }),
+  }));
   return res.json();
 };
 const turnStart = (session, turn, time) => sessionHandler({ id: session }, { type: 'turn/start', time, data: { turn } });
@@ -161,6 +175,14 @@ await post('sess-G', 'g3');
 check('queue read', JSON.stringify(await getTexts('sess-G')) === JSON.stringify(['g1', 'g2', 'g3']));
 check('remove one by index', JSON.stringify((await removeIndex('sess-G', 1)).queue.map((i) => i.text)) === JSON.stringify(['g1', 'g3']));
 check('out-of-range index is a no-op', JSON.stringify((await removeIndex('sess-G', 9)).queue.map((i) => i.text)) === JSON.stringify(['g1', 'g3']));
+const missingIndexResponse = await route.fetch(new Request(base, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ sessionId: 'sess-G', action: 'remove' }),
+}));
+check('remove requires a non-negative integer index',
+  missingIndexResponse.status === 400 && (await missingIndexResponse.json()).reason === 'bad-index'
+  && JSON.stringify(await getTexts('sess-G')) === JSON.stringify(['g1', 'g3']));
 check('clear the queue', JSON.stringify((await clearQueue('sess-G')).queue) === '[]');
 
 now += 1000;
@@ -292,8 +314,18 @@ const removeButtons = buttonsOf(draw()).filter((button) => button.props['aria-la
 calls.length = 0;
 if (removeButtons.length === 3) await removeButtons[1].props.onClick();
 await new Promise((resolve) => setTimeout(resolve, 20));
-check('removing a row targets its index',
-  calls.length === 1 && calls[0].method === 'DELETE' && calls[0].url.endsWith('?sessionId=sess-1&index=1'));
+const removeBody = JSON.parse((calls[0] || {}).body || '{}');
+check('removing a row posts its index',
+  calls.length === 1 && calls[0].method === 'POST' && calls[0].url === ids.clientRoute
+  && removeBody.sessionId === 'sess-1' && removeBody.action === 'remove' && removeBody.index === 1);
+const clearButton = buttonsOf(draw()).find((button) => collectText(button).join('') === '\u6e05\u7a7a');
+calls.length = 0;
+if (clearButton !== undefined) await clearButton.props.onClick();
+await new Promise((resolve) => setTimeout(resolve, 20));
+const clearBody = JSON.parse((calls[0] || {}).body || '{}');
+check('clearing posts a clear action',
+  calls.length === 1 && calls[0].method === 'POST' && calls[0].url === ids.clientRoute
+  && clearBody.sessionId === 'sess-1' && clearBody.action === 'clear');
 slotStore[0] = 'queued text';
 const queueButton = buttonsOf(draw()).find((button) => collectText(button).join('') === '\u52a0\u5165\u961f\u5217');
 calls.length = 0;

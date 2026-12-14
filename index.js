@@ -120,7 +120,9 @@ function apply(ctx) {
     () =>
       ctx.connection.fetch.register({
         path: ROUTE_PATH,
-        methods: ['GET', 'HEAD', 'POST', 'DELETE'],
+        // DSH 0.3.0's exact-Fetch contract supports only GET, HEAD and POST;
+        // removals and clears therefore travel as POST bodies, not DELETE.
+        methods: ['GET', 'HEAD', 'POST'],
         requestBody: 'buffered',
         fetch: async (request) => {
           const url = new URL(request.url, 'http://localhost');
@@ -128,25 +130,6 @@ function apply(ctx) {
 
           if (request.method === 'GET' || request.method === 'HEAD') {
             if (querySession.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
-            return json({ ok: true, sessionId: querySession, queue: snapshot(liveQueue(querySession)) });
-          }
-
-          if (request.method === 'DELETE') {
-            if (querySession.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
-            const rawIndex = url.searchParams.get('index');
-            if (rawIndex === null || rawIndex === '') {
-              queues.delete(querySession);
-              return json({ ok: true, sessionId: querySession, queue: [] });
-            }
-            const index = Number(rawIndex);
-            if (!Number.isInteger(index) || index < 0) {
-              return json({ ok: false, reason: 'bad-index' }, 400);
-            }
-            const queue = liveQueue(querySession);
-            // A splice past the end is a no-op, so a stale row simply keeps the
-            // queue as it is instead of deleting the wrong text.
-            queue.splice(index, 1);
-            remember(querySession, queue);
             return json({ ok: true, sessionId: querySession, queue: snapshot(liveQueue(querySession)) });
           }
 
@@ -159,6 +142,24 @@ function apply(ctx) {
           const sessionId = typeof body?.sessionId === 'string' && body.sessionId.length > 0
             ? body.sessionId
             : querySession;
+          if (body?.action === 'clear') {
+            if (sessionId.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
+            queues.delete(sessionId);
+            return json({ ok: true, sessionId, queue: [] });
+          }
+          if (body?.action === 'remove') {
+            if (sessionId.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
+            const index = body.index;
+            if (!Number.isInteger(index) || index < 0) {
+              return json({ ok: false, reason: 'bad-index' }, 400);
+            }
+            const queue = liveQueue(sessionId);
+            // A splice past the end is a no-op, so a stale row simply keeps the
+            // queue as it is instead of deleting the wrong text.
+            queue.splice(index, 1);
+            remember(sessionId, queue);
+            return json({ ok: true, sessionId, queue: snapshot(liveQueue(sessionId)) });
+          }
           const text = typeof body?.text === 'string' ? body.text : '';
           if (sessionId.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
           if (text.trim().length === 0) return json({ ok: false, reason: 'empty' }, 400);

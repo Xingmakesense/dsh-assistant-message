@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.1 — 2026-12-15
+
+- **DSH 0.3.0-rc.2 compatibility.** The Host registers only the exact-Fetch methods
+  declared by 0.3.0-rc.2 (`GET`, `HEAD`, `POST`). Removing one queue row and clearing the
+  queue now use `POST` actions with `{ sessionId, action: 'remove', index }` and
+  `{ sessionId, action: 'clear' }`; the previous `DELETE` route is gone. Queue order,
+  one-claim-per-turn, staged-before-turn eligibility, purpose filtering and TTL are unchanged.
+- **Client compatibility confirmed.** The hand-written `require('react')` Client uses APIs
+  still present under DSH's React 19.3.1 shared runtime. The page uses no Slot or theme
+  hook, its CSS tokens remain in DSH, and its descriptor matches Better Sidebar 0.35.1's
+  `registerTab` contract.
+- **Verification and docs.** Added the optional `scripts/verify-dsh.mjs` real-DSH
+  contract check and an `npm test` entry for `scripts/verify.mjs`. Both READMEs now state
+  the tested versions and the absence of a DSH version gate (`engines.dsh` or a
+  `@deepseek-ai/dsh*` peer range) in `package.json`.
+
 ## 1.1.0 — 2026-12-05
 
 - **Documentation rewritten in both languages.** `README.md` is plain English and

@@ -45,8 +45,11 @@ for never exists); the Host half keeps working exactly as before.
 | Read | `GET .../pending?sessionId=<id>` → `{ ok, sessionId, queue: [{ text, at }] }` |
 | Order | FIFO per Session: index 0 answers that Session's next model call |
 | Lifetime | each queued text is dropped 10 minutes after it was staged |
-| Remove one | `DELETE .../pending?sessionId=<id>&index=<n>` (out of range = no-op) |
-| Clear | `DELETE .../pending?sessionId=<id>` |
+| Remove one | `POST .../pending` with `{ sessionId, action: 'remove', index }` (out of range = no-op) |
+| Clear | `POST .../pending` with `{ sessionId, action: 'clear' }` |
+
+DSH 0.3.0-rc.2's `ConnectionFetchMethod` declares only `GET`, `HEAD` and `POST`, so the
+route no longer registers `DELETE`; removal and clearing travel as POST actions instead.
 
 The replacement is one-shot per queued text: the hook shifts it off the queue
 before returning the synthetic stream, so the following turn consumes the next

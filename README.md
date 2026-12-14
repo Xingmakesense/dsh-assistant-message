@@ -32,13 +32,21 @@ the model believes it said exactly that.
 | **Thinking** | That turn has no reasoning either — the model never ran. |
 | **Safety** | Nothing is written outside the normal event flow, so a conversation cannot be corrupted. |
 
-## Requirements
+## Requirements and compatibility
 
-- DSH with the `betterSidebar` client service — the page is a tab in
-  [Better Sidebar](https://github.com/omdsh-dev/DSH-better-sidebar)'s registry.
-- Without Better Sidebar the Client half simply never activates (it has no registry to
-  register into). The Host half keeps working: the staging route and the stream replacement
-  are independent of the UI.
+- Tested with **DSH 0.3.0-rc.2** and **Better Sidebar 0.35.1** (`dsh-better-sidebar`).
+  The Host uses the 0.3.0-rc.2 `connection.fetch.register`, `agents.currentInitiator()`,
+  `llm/stream`, and `session/event` surfaces; the Client uses the shared **React 19**
+  browser module table and Better Sidebar's `registerTab` API.
+- The page is a tab in
+  [Better Sidebar](https://github.com/omdsh-dev/DSH-better-sidebar)'s registry. Without
+  it the Client half simply never activates (it has no registry to register into). The
+  Host half keeps working: the staging route and the stream replacement are independent
+  of the UI.
+- The package declares **no DSH version gate** — no `engines.dsh` and no
+  `@deepseek-ai/dsh*` peer range. DSH therefore does not refuse it on another version;
+  only 0.3.0-rc.2 is tested. A later DSH release may change these Host or Better Sidebar
+  contracts, so do not treat installation success as a compatibility promise.
 
 ## Install
 
@@ -114,13 +122,23 @@ change needs a `dsh web` restart; the Client half is served fresh.
 ```bash
 node --check index.js
 node --check client.js
-node scripts/verify.mjs
+npm test
 ```
 
-`scripts/verify.mjs` is the reproducible check and needs no dependencies. It asserts identity
-wiring, the queue and turn-scoped consumption behaviour, the `purpose` gate, and the Client
-registration and render contract. The real-React render check is skipped unless `react` can be
-resolved.
+`npm test` runs `scripts/verify.mjs`, the reproducible check that needs no dependencies. It
+asserts identity wiring, the queue and turn-scoped consumption behaviour, the `purpose` gate,
+and the Client registration and render contract. The real-React render check is skipped unless
+`react` can be resolved; this release was checked with React 19.3.1.
+
+For an installed DSH 0.3.0-rc.2, the optional integration check loads the real Cordis,
+Connection and compatibility code from the DSH bundle (it never touches a profile):
+
+```bash
+ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/verify-dsh.mjs
+```
+
+Pass `--dsh-packages <.../@deepseek-ai>` if the executable path does not reveal the bundled
+packages.
 
 ```text
 index.js             Host half: staging route + llm/stream replacement
@@ -128,6 +146,7 @@ client.js            Client half: the Better Sidebar page
 cordis.patch.yml     bundle patch that mounts the plugin
 docs/DETAIL.md       design notes, consumption rules, caveats
 scripts/verify.mjs   dependency-free verification
+scripts/verify-dsh.mjs  optional real-DSH contract check
 locale/*.json        marketplace metadata
 ```
 

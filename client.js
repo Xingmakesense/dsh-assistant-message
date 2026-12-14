@@ -316,10 +316,12 @@ window.__ModuleLoader__.load({
       const removeAt = async (index) => {
         if (sessionId === '') return;
         try {
-          const response = await fetch(
-            `${ROUTE}?sessionId=${encodeURIComponent(sessionId)}&index=${index}`,
-            { method: 'DELETE', credentials: 'include' },
-          );
+          const response = await fetch(ROUTE, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, action: 'remove', index }),
+          });
           const body = await response.json().catch(() => ({}));
           if (Array.isArray(body?.queue)) setQueue(body.queue);
         } catch {
@@ -330,9 +332,11 @@ window.__ModuleLoader__.load({
       const clearAll = async () => {
         if (sessionId === '') return;
         try {
-          const response = await fetch(`${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, {
-            method: 'DELETE',
+          const response = await fetch(ROUTE, {
+            method: 'POST',
             credentials: 'include',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, action: 'clear' }),
           });
           const body = await response.json().catch(() => ({}));
           setQueue(Array.isArray(body?.queue) ? body.queue : []);

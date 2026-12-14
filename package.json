@@ -1,6 +1,6 @@
 {
   "name": "dsh-assistant-message",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Stage the assistant's next reply: it answers with your text as an ordinary native AI message.",
   "license": "MIT",
@@ -27,6 +27,9 @@
     "red-team"
   ],
   "icon": "./icon.svg",
+  "scripts": {
+    "test": "node scripts/verify.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -41,6 +44,7 @@
     "locale/*.json",
     "docs",
     "scripts/verify.mjs",
+    "scripts/verify-dsh.mjs",
     "icon.svg",
     "README.md",
     "README.zh-CN.md",
