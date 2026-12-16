@@ -55,20 +55,31 @@ check('package declares no DSH version gate',
 check('package declares the web client module',
   pkg.dsh?.client?.platform === 'web' && Array.isArray(pkg.dsh.client.inject)
   && pkg.dsh.client.inject.every((name) => typeof name === 'string') && pkg.exports?.['./client'] !== undefined);
+check('client component carries no legacy AiVoice naming', !/AiVoice/.test(clientSource));
 
 /* ------------------------------------------------------------------ */
 /* 2. host: queue + turn-scoped consumption                            */
 /* ------------------------------------------------------------------ */
 const host = await import(pathToFileURL(join(root, 'index.js')).href);
 const handlers = new Map();
+const disposers = [];
+const hostEffectLabels = [];
 let route;
 let currentAgent = { id: 'sess-A' };
 host.apply({
-  effect: (fn) => fn(),
+  effect: (fn, label) => {
+    hostEffectLabels.push(label);
+    const cleanup = fn();
+    if (typeof cleanup === 'function') disposers.push(cleanup);
+    return cleanup;
+  },
   connection: { fetch: { register: (spec) => { route = spec; return () => {}; } } },
   on: (event, handler) => { handlers.set(event, handler); return () => {}; },
   agents: { currentInitiator: () => currentAgent },
 });
+check('host effect labels are namespaced to dsh-assistant-message',
+  hostEffectLabels.length >= 4 && hostEffectLabels.every((label) => typeof label === 'string' && label.startsWith('dsh-assistant-message:')),
+  JSON.stringify(hostEffectLabels));
 const streamHandler = handlers.get('llm/stream');
 const sessionHandler = handlers.get('session/event');
 check('host registers the staging route', route !== undefined && route.methods.indexOf('POST') !== -1);
@@ -221,6 +232,79 @@ check('the request sessionId alone is enough',
 check('a request naming another session takes nothing',
   (await consume(undefined, { sessionId: 'sess-Z' })).provider === true);
 
+/* conditional GET (ETag / 304) and lightweight HEAD */
+now += 1000;
+const emptyGet = await route.fetch(new Request(base + '?sessionId=sess-etag'));
+const emptyEtag = emptyGet.headers.get('etag');
+check('GET returns an ETag header', typeof emptyEtag === 'string' && emptyEtag.length > 0, String(emptyEtag));
+const notModifiedEmpty = await route.fetch(new Request(base + '?sessionId=sess-etag', {
+  headers: { 'if-none-match': emptyEtag },
+}));
+check('unchanged empty queue returns 304 without body',
+  notModifiedEmpty.status === 304 && (await notModifiedEmpty.text()) === '');
+const headOk = await route.fetch(new Request(base + '?sessionId=sess-etag', { method: 'HEAD' }));
+check('HEAD returns 200 with ETag and empty body',
+  headOk.status === 200 && headOk.headers.get('etag') === emptyEtag && (await headOk.text()) === '');
+const headNoSession = await route.fetch(new Request(base, { method: 'HEAD' }));
+check('HEAD without sessionId returns 400 with empty body',
+  headNoSession.status === 400 && (await headNoSession.text()) === '');
+await post('sess-etag', 'hello');
+const afterStageGet = await route.fetch(new Request(base + '?sessionId=sess-etag', {
+  headers: { 'if-none-match': emptyEtag },
+}));
+const stagedEtag = afterStageGet.headers.get('etag');
+check('staging invalidates the previous ETag',
+  afterStageGet.status === 200 && stagedEtag !== emptyEtag
+  && JSON.stringify((await afterStageGet.json()).queue.map((i) => i.text)) === JSON.stringify(['hello']));
+const notModifiedStaged = await route.fetch(new Request(base + '?sessionId=sess-etag', {
+  headers: { 'if-none-match': stagedEtag },
+}));
+check('unchanged non-empty queue returns 304', notModifiedStaged.status === 304);
+await consume(undefined, { sessionId: 'sess-etag' });
+const afterConsumeGet = await route.fetch(new Request(base + '?sessionId=sess-etag', {
+  headers: { 'if-none-match': stagedEtag },
+}));
+check('consumption invalidates the ETag',
+  afterConsumeGet.status === 200 && (await afterConsumeGet.json()).queue.length === 0);
+
+/* memory bounds: per-session queue cap and cross-session LRU cap */
+now += 1000;
+for (let i = 0; i < 128; i += 1) await post('sess-cap', 'm' + i);
+const overflowRes = await route.fetch(new Request(base, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ sessionId: 'sess-cap', text: 'overflow' }),
+}));
+check('per-session queue is bounded at 128 items',
+  overflowRes.status === 400 && (await overflowRes.json()).reason === 'queue-full');
+await clearQueue('sess-cap');
+
+now += 1000;
+for (let i = 0; i < 260; i += 1) await post('sess-bound-' + i, 'v' + i);
+check('oldest idle session is evicted above 256 sessions',
+  JSON.stringify(await getTexts('sess-bound-0')) === '[]'
+  && JSON.stringify(await getTexts('sess-bound-259')) === JSON.stringify(['v259']));
+
+/* lifecycle isolation and disposal cleanup */
+let route2;
+const disposers2 = [];
+host.apply({
+  effect: (fn) => {
+    const cleanup = fn();
+    if (typeof cleanup === 'function') disposers2.push(cleanup);
+    return cleanup;
+  },
+  connection: { fetch: { register: (spec) => { route2 = spec; return () => {}; } } },
+  on: () => () => {},
+  agents: { currentInitiator: () => undefined },
+});
+const isolatedRes = await route2.fetch(new Request(base + '?sessionId=sess-bound-259'));
+check('separate plugin instances do not share queue state', (await isolatedRes.json()).queue.length === 0);
+disposers2.forEach((fn) => fn());
+disposers.forEach((fn) => fn());
+const afterDisposeGet = await route.fetch(new Request(base + '?sessionId=sess-bound-259'));
+check('disposing the host plugin clears all queued state', (await afterDisposeGet.json()).queue.length === 0);
+
 Date.now = realNow;
 
 /* ------------------------------------------------------------------ */
@@ -244,13 +328,17 @@ const stubReact = {
   useEffect: () => {},
 };
 const tabs = [];
+const clientEffectLabels = [];
 const loaded = loadClient(stubReact);
 setLanguage('zh-CN');
 loaded.mod.apply({
-  effect: (fn) => { fn(); return () => {}; },
+  effect: (fn, label) => { clientEffectLabels.push(label); fn(); return () => {}; },
   get slots() { throw new Error('apply() touched ctx.slots'); },
   betterSidebar: { registerTab: (descriptor) => { tabs.push(descriptor); return () => {}; } },
 });
+check('client effect labels are namespaced to dsh-assistant-message',
+  clientEffectLabels.length >= 1 && clientEffectLabels.every((label) => typeof label === 'string' && label.startsWith('dsh-assistant-message:')),
+  JSON.stringify(clientEffectLabels));
 const descriptor = tabs[0] || {};
 check('client module id matches the package', loaded.captured.id === pkg.name);
 check('client injects the sidebar service only',
@@ -335,6 +423,151 @@ const posted = calls.find((call) => call.method === 'POST') || {};
 check('queueing posts the session and the text',
   posted.url === ids.clientRoute && JSON.parse(posted.body || '{}').text === 'queued text');
 check('the input clears after queueing', slotStore[0] === '');
+
+/* long text truncation in preview and tooltip */
+const huge = 'x'.repeat(2000);
+slotStore[3] = [{ text: huge, at: 10 }];
+const textSpan = collectNodes(draw()).find((node) => node.type === 'span' && typeof node.props.title === 'string');
+check('long staged text preview and tooltip are bounded',
+  textSpan !== undefined
+  && collectText(textSpan).join('').length <= 49
+  && textSpan.props.title.length <= 503);
+
+/* adaptive polling, ETag/304, sameQueue bailout, and cleanup */
+{
+  const effectCleanups = [];
+  const stateSlots = Object.create(null);
+  const refSlots = Object.create(null);
+  let stateIdx = 0;
+  let refIdx = 0;
+  let queueUpdateCount = 0;
+  const scheduledTimers = new Set();
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn, ms) => {
+    const id = { id: nextTimerId++, fn, ms };
+    scheduledTimers.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { scheduledTimers.delete(id); };
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    visibilityState: 'visible',
+    addEventListener: (name, fn) => {
+      if (!docListeners.has(name)) docListeners.set(name, new Set());
+      docListeners.get(name).add(fn);
+    },
+    removeEventListener: (name, fn) => { docListeners.get(name)?.delete(fn); },
+  };
+  const effectReact = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat() }),
+    useState: (init) => {
+      const key = stateIdx++;
+      if (!(key in stateSlots)) stateSlots[key] = typeof init === 'function' ? init() : init;
+      return [stateSlots[key], (next) => {
+        const prev = stateSlots[key];
+        const value = typeof next === 'function' ? next(prev) : next;
+        if (key === 3 && value !== prev) queueUpdateCount += 1;
+        stateSlots[key] = value;
+      }];
+    },
+    useRef: (init) => {
+      const key = refIdx++;
+      if (!(key in refSlots)) refSlots[key] = { current: init };
+      return refSlots[key];
+    },
+    useEffect: (fn) => {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') effectCleanups.push(cleanup);
+    },
+  };
+  const effMod = loadClient(effectReact);
+  globalThis.window.addEventListener = (name, fn) => {
+    if (!winListeners.has(name)) winListeners.set(name, new Set());
+    winListeners.get(name).add(fn);
+  };
+  globalThis.window.removeEventListener = (name, fn) => { winListeners.get(name)?.delete(fn); };
+  let EffPage = null;
+  effMod.mod.apply({ effect: (fn) => fn(), betterSidebar: { registerTab: (d) => { EffPage = d.component; return () => {}; } } });
+
+  let fetchCount = 0;
+  let jsonCalls = 0;
+  let mockStatus = 200;
+  let mockQueue = [];
+  let mockEtag = '"0"';
+  let lastIfNoneMatch = null;
+  globalThis.fetch = async (_url, init = {}) => {
+    fetchCount += 1;
+    lastIfNoneMatch = init.headers?.['if-none-match'] ?? null;
+    return {
+      status: mockStatus,
+      ok: mockStatus >= 200 && mockStatus < 300,
+      headers: { get: (k) => (k.toLowerCase() === 'etag' ? mockEtag : null) },
+      json: async () => {
+        jsonCalls += 1;
+        return { ok: true, sessionId: 'sess-poll', queue: mockQueue.map((item) => ({ ...item })) };
+      },
+    };
+  };
+
+  const renderEff = (props) => {
+    while (effectCleanups.length > 0) effectCleanups.pop()();
+    stateIdx = 0;
+    refIdx = 0;
+    return EffPage(props);
+  };
+
+  const flush = () => new Promise((resolve) => realSetTimeout(resolve, 0));
+
+  /* hidden tab performs zero fetches and arms zero timers */
+  renderEff({ scope: { sessionId: 'sess-poll' }, visible: false });
+  check('hidden sidebar tab performs no fetch and arms no poll timer',
+    fetchCount === 0 && scheduledTimers.size === 0);
+
+  /* visible tab with empty queue fetches once and arms zero poll timers */
+  renderEff({ scope: { sessionId: 'sess-poll' }, visible: true });
+  await flush();
+  check('visible tab with empty queue fetches once and arms no poll timer',
+    fetchCount === 1 && scheduledTimers.size === 0);
+
+  /* visible tab with non-empty queue arms poll timer, sends If-None-Match, skips 304 JSON parse */
+  mockQueue = [{ text: 'queued-1', at: 100 }];
+  mockEtag = '"7"';
+  stateSlots[3] = [{ text: 'queued-1', at: 100 }];
+  queueUpdateCount = 0;
+  renderEff({ scope: { sessionId: 'sess-poll' }, visible: true });
+  await flush();
+  check('identical queue from Host skips redundant React state update',
+    queueUpdateCount === 0, `queueUpdateCount=${queueUpdateCount}`);
+  check('visible tab with non-empty queue arms one poll timer',
+    scheduledTimers.size === 1, `timers=${scheduledTimers.size}`);
+
+  /* trigger scheduled poll with 304 Not Modified */
+  mockStatus = 304;
+  const prevJsonCalls = jsonCalls;
+  const [pollTimer] = [...scheduledTimers];
+  scheduledTimers.delete(pollTimer);
+  pollTimer.fn();
+  await flush();
+  check('poll sends cached ETag via If-None-Match and skips json() on 304',
+    lastIfNoneMatch === '"7"' && jsonCalls === prevJsonCalls && queueUpdateCount === 0,
+    JSON.stringify({ lastIfNoneMatch, jsonCalls, prevJsonCalls, queueUpdateCount }));
+
+  /* unmount cleanup releases all timers and listeners */
+  while (effectCleanups.length > 0) effectCleanups.pop()();
+  const remainingDocListeners = [...docListeners.values()].reduce((n, s) => n + s.size, 0);
+  const remainingWinListeners = [...winListeners.values()].reduce((n, s) => n + s.size, 0);
+  check('unmount cleans up all timers and event listeners',
+    scheduledTimers.size === 0 && remainingDocListeners === 0 && remainingWinListeners === 0);
+
+  globalThis.setTimeout = realSetTimeout;
+  globalThis.clearTimeout = realClearTimeout;
+  globalThis.document = prevDoc;
+}
 
 /* ------------------------------------------------------------------ */
 /* 4. server-side render smoke (optional)                              */

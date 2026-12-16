@@ -23,53 +23,26 @@ const inject = ['connection', 'agents'];
 /** How long one staged text waits for its turn before it is dropped, in ms. */
 const PENDING_TTL_MS = 10 * 60 * 1000;
 
-/**
- * The staged replies, per Session, in staging order: index 0 is the text the
- * Session's next turn consumes. One queue per conversation, so two
- * conversations can queue independently.
- * @type {Map<string, { text: string, at: number }[]>}
- */
-const queues = new Map();
+/** Upper bound on tracked sessions in memory to keep long-running hosts bounded. */
+const MAX_SESSIONS = 256;
 
-/** One JSON response. */
-function json(body, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
-  });
+/** Upper bound on queued entries per session. */
+const MAX_QUEUE_LENGTH = 128;
+
+/** Shared response headers for JSON replies. */
+const JSON_HEADERS = Object.freeze({
+  'content-type': 'application/json',
+  'cache-control': 'no-store',
+});
+
+/** Shared ETag for an empty session queue. */
+const EMPTY_ETAG = '"0"';
+
+/** One JSON response, optionally tagged with an ETag for conditional polls. */
+function json(body, status = 200, etag) {
+  const headers = etag === undefined ? JSON_HEADERS : { ...JSON_HEADERS, etag };
+  return new Response(JSON.stringify(body), { status, headers });
 }
-
-/**
- * Drop every staged text that waited longer than the TTL and return what is
- * left of that Session's queue.
- * @param sessionId - the Session whose queue to sweep.
- * @returns The live queue (empty when the Session had none or all expired).
- */
-function liveQueue(sessionId) {
-  const queue = queues.get(sessionId);
-  if (queue === undefined) return [];
-  const now = Date.now();
-  const live = queue.filter((item) => now - item.at <= PENDING_TTL_MS);
-  if (live.length === 0) queues.delete(sessionId);
-  else queues.set(sessionId, live);
-  return live;
-}
-
-/** Store one Session's queue, forgetting it when it became empty. */
-function remember(sessionId, queue) {
-  if (queue.length === 0) queues.delete(sessionId);
-  else queues.set(sessionId, queue);
-}
-
-/**
- * Per-Session turn bookkeeping for the one-claim-per-turn rule: the current
- * turn, when it started, and whether that turn already had its chance to
- * consume a staged text. `claimed` is set on the turn's FIRST model call even
- * when the queue was empty, so a provider retry cannot take an entry the
- * operator staged afterwards.
- * @type {Map<string, { turn: number | undefined, startedAt: number, claimed: boolean }>}
- */
-const turns = new Map();
 
 /**
  * The Session an agent works for: the initiator's `session.id` is
@@ -80,17 +53,6 @@ const turns = new Map();
 function sessionIdOf(agent) {
   const id = agent?.session?.id ?? agent?.id;
   return typeof id === 'string' && id.length > 0 ? id : undefined;
-}
-
-/**
- * The public view of one queue: the staged text and when it was staged. The
- * internal array is never handed out, so a route handler cannot mutate it by
- * accident.
- * @param queue - the live queue.
- * @returns A JSON-safe copy.
- */
-function snapshot(queue) {
-  return queue.map((item) => ({ text: item.text, at: item.at }));
 }
 
 /**
@@ -116,6 +78,133 @@ async function* stagedStream(text) {
  * @param ctx - plugin context carrying `connection` and `agents`.
  */
 function apply(ctx) {
+  /**
+   * The staged replies, per Session, in staging order: index 0 is the text the
+   * Session's next turn consumes. Scoped to this plugin lifecycle so reloads
+   * and disposals release all retained memory cleanly.
+   * @type {Map<string, { items: { text: string, at: number }[], rev: number }>}
+   */
+  const queues = new Map();
+
+  /**
+   * Per-Session turn bookkeeping for the one-claim-per-turn rule: the current
+   * turn, when it started, and whether that turn already had its chance to
+   * consume a staged text. `claimed` is set on the turn's FIRST model call even
+   * when the queue was empty, so a provider retry cannot take an entry the
+   * operator staged afterwards.
+   * @type {Map<string, { turn: number | undefined, startedAt: number, claimed: boolean }>}
+   */
+  const turns = new Map();
+
+  let nextRev = 1;
+  let sweepTimer = null;
+  let sweepAt = 0;
+  let disposed = false;
+
+  const etagOf = (entry) => (entry === undefined ? EMPTY_ETAG : `"${entry.rev}"`);
+
+  const clearSweepTimer = () => {
+    if (sweepTimer !== null) {
+      clearTimeout(sweepTimer);
+      sweepTimer = null;
+      sweepAt = 0;
+    }
+  };
+
+  /**
+   * Sweep expired entries across all sessions so abandoned queues never linger
+   * in memory past the TTL.
+   */
+  const sweepExpired = (now) => {
+    for (const [sessionId, entry] of queues) {
+      const items = entry.items;
+      let anyExpired = false;
+      for (let i = 0; i < items.length; i += 1) {
+        if (now - items[i].at > PENDING_TTL_MS) {
+          anyExpired = true;
+          break;
+        }
+      }
+      if (!anyExpired) continue;
+      const live = items.filter((item) => now - item.at <= PENDING_TTL_MS);
+      if (live.length === 0) {
+        queues.delete(sessionId);
+      } else {
+        entry.items = live;
+        entry.rev = nextRev++;
+      }
+    }
+  };
+
+  /**
+   * Keep at most one unref'd expiration timer active, and zero timers when all
+   * queues are empty.
+   */
+  const scheduleSweep = () => {
+    if (disposed || queues.size === 0) {
+      clearSweepTimer();
+      return;
+    }
+    let earliestAt = Infinity;
+    for (const entry of queues.values()) {
+      const items = entry.items;
+      for (let i = 0; i < items.length; i += 1) {
+        if (items[i].at < earliestAt) earliestAt = items[i].at;
+      }
+    }
+    if (!Number.isFinite(earliestAt)) return;
+    const targetAt = earliestAt + PENDING_TTL_MS;
+    if (sweepTimer !== null && sweepAt <= targetAt) return;
+    clearSweepTimer();
+    const delay = Math.max(1000, targetAt - Date.now());
+    sweepAt = targetAt;
+    sweepTimer = setTimeout(() => {
+      sweepTimer = null;
+      sweepAt = 0;
+      sweepExpired(Date.now());
+      scheduleSweep();
+    }, delay);
+    sweepTimer.unref?.();
+  };
+
+  /**
+   * Drop expired items for one Session and return its live queue entry, or
+   * undefined when empty. Avoids allocating when nothing has expired.
+   */
+  const liveEntry = (sessionId, now = Date.now()) => {
+    const entry = queues.get(sessionId);
+    if (entry === undefined) return undefined;
+    const items = entry.items;
+    let anyExpired = false;
+    for (let i = 0; i < items.length; i += 1) {
+      if (now - items[i].at > PENDING_TTL_MS) {
+        anyExpired = true;
+        break;
+      }
+    }
+    if (!anyExpired) return entry;
+    const live = items.filter((item) => now - item.at <= PENDING_TTL_MS);
+    if (live.length === 0) {
+      queues.delete(sessionId);
+      scheduleSweep();
+      return undefined;
+    }
+    entry.items = live;
+    entry.rev = nextRev++;
+    scheduleSweep();
+    return entry;
+  };
+
+  ctx.effect(
+    () => () => {
+      disposed = true;
+      clearSweepTimer();
+      queues.clear();
+      turns.clear();
+    },
+    'dsh-assistant-message: state cleanup',
+  );
+
   ctx.effect(
     () =>
       ctx.connection.fetch.register({
@@ -129,8 +218,27 @@ function apply(ctx) {
           const querySession = url.searchParams.get('sessionId') ?? '';
 
           if (request.method === 'GET' || request.method === 'HEAD') {
-            if (querySession.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
-            return json({ ok: true, sessionId: querySession, queue: snapshot(liveQueue(querySession)) });
+            if (querySession.length === 0) {
+              return request.method === 'HEAD'
+                ? new Response(null, { status: 400, headers: JSON_HEADERS })
+                : json({ ok: false, reason: 'no-session' }, 400);
+            }
+            const entry = liveEntry(querySession);
+            const etag = etagOf(entry);
+            if (request.headers.get('if-none-match') === etag) {
+              return new Response(null, {
+                status: 304,
+                headers: { 'cache-control': 'no-store', etag },
+              });
+            }
+            if (request.method === 'HEAD') {
+              return new Response(null, { status: 200, headers: { ...JSON_HEADERS, etag } });
+            }
+            return json(
+              { ok: true, sessionId: querySession, queue: entry === undefined ? [] : entry.items },
+              200,
+              etag,
+            );
           }
 
           let body;
@@ -144,8 +252,8 @@ function apply(ctx) {
             : querySession;
           if (body?.action === 'clear') {
             if (sessionId.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
-            queues.delete(sessionId);
-            return json({ ok: true, sessionId, queue: [] });
+            if (queues.delete(sessionId)) scheduleSweep();
+            return json({ ok: true, sessionId, queue: [] }, 200, EMPTY_ETAG);
           }
           if (body?.action === 'remove') {
             if (sessionId.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
@@ -153,45 +261,79 @@ function apply(ctx) {
             if (!Number.isInteger(index) || index < 0) {
               return json({ ok: false, reason: 'bad-index' }, 400);
             }
-            const queue = liveQueue(sessionId);
+            const entry = liveEntry(sessionId);
             // A splice past the end is a no-op, so a stale row simply keeps the
             // queue as it is instead of deleting the wrong text.
-            queue.splice(index, 1);
-            remember(sessionId, queue);
-            return json({ ok: true, sessionId, queue: snapshot(liveQueue(sessionId)) });
+            if (entry !== undefined && index < entry.items.length) {
+              entry.items.splice(index, 1);
+              if (entry.items.length === 0) {
+                queues.delete(sessionId);
+              } else {
+                entry.rev = nextRev++;
+              }
+              scheduleSweep();
+            }
+            const current = queues.get(sessionId);
+            return json(
+              { ok: true, sessionId, queue: current === undefined ? [] : current.items },
+              200,
+              etagOf(current),
+            );
           }
           const text = typeof body?.text === 'string' ? body.text : '';
           if (sessionId.length === 0) return json({ ok: false, reason: 'no-session' }, 400);
           if (text.trim().length === 0) return json({ ok: false, reason: 'empty' }, 400);
 
-          const queue = liveQueue(sessionId);
-          queue.push({ text, at: Date.now() });
-          remember(sessionId, queue);
-          return json({ ok: true, sessionId, queue: snapshot(queue) });
+          const now = Date.now();
+          let entry = liveEntry(sessionId, now);
+          if (entry === undefined) {
+            if (queues.size >= MAX_SESSIONS) {
+              sweepExpired(now);
+              if (queues.size >= MAX_SESSIONS) queues.delete(queues.keys().next().value);
+            }
+            entry = { items: [{ text, at: now }], rev: nextRev++ };
+            queues.set(sessionId, entry);
+          } else {
+            if (entry.items.length >= MAX_QUEUE_LENGTH) {
+              return json({ ok: false, reason: 'queue-full' }, 400);
+            }
+            entry.items.push({ text, at: now });
+            entry.rev = nextRev++;
+            // Refresh insertion order so active sessions are kept ahead of idle ones.
+            queues.delete(sessionId);
+            queues.set(sessionId, entry);
+          }
+          scheduleSweep();
+          return json({ ok: true, sessionId, queue: entry.items }, 200, etagOf(entry));
         },
       }),
-    'assistant-message: staging route',
+    'dsh-assistant-message: staging route',
   );
 
   ctx.effect(
     () =>
       ctx.on('session/event', function (session, event) {
+        if (event === null || event === undefined) return;
+        const type = event.type;
+        if (type !== 'turn/start' && type !== 'turn/end') return;
         const sessionId = typeof session?.id === 'string' ? session.id : '';
-        if (sessionId.length === 0 || event === null || event === undefined) return;
-        if (event.type === 'turn/start') {
-          const turn = Number(event.data?.turn);
-          turns.set(sessionId, {
-            turn: Number.isSafeInteger(turn) ? turn : undefined,
-            startedAt: Number(event.time) || Date.now(),
-            claimed: false,
-          });
-          // Keep the table bounded on a long-running host.
-          if (turns.size > 256) turns.delete(turns.keys().next().value);
+        if (sessionId.length === 0) return;
+        if (type === 'turn/end') {
+          turns.delete(sessionId);
           return;
         }
-        if (event.type === 'turn/end') turns.delete(sessionId);
+        const turn = Number(event.data?.turn);
+        // Refresh insertion order so long-lived active sessions are not evicted first.
+        turns.delete(sessionId);
+        turns.set(sessionId, {
+          turn: Number.isSafeInteger(turn) ? turn : undefined,
+          startedAt: Number(event.time) || Date.now(),
+          claimed: false,
+        });
+        // Keep the table bounded on a long-running host.
+        if (turns.size > MAX_SESSIONS) turns.delete(turns.keys().next().value);
       }),
-    'assistant-message: turn tracking',
+    'dsh-assistant-message: turn tracking',
   );
 
   ctx.effect(
@@ -215,8 +357,14 @@ function apply(ctx) {
         const state = turns.get(sessionId);
         if (state !== undefined && state.claimed) return next();
 
-        const queue = liveQueue(sessionId);
-        const head = queue[0];
+        // Fast path: nothing queued for this Session, still spend the turn's claim.
+        if (!queues.has(sessionId)) {
+          if (state !== undefined) state.claimed = true;
+          return next();
+        }
+
+        const entry = liveEntry(sessionId);
+        const head = entry?.items[0];
         // A text staged after this turn began belongs to the NEXT turn, so it
         // cannot hijack a turn that is already running.
         const eligible = head !== undefined && (state === undefined || head.at <= state.startedAt);
@@ -225,13 +373,18 @@ function apply(ctx) {
         if (state !== undefined) state.claimed = true;
         if (!eligible) return next();
 
-        queue.shift();
+        entry.items.shift();
         // Only the consumed text leaves the queue: the rest still answer the
         // following turns in the order they were staged.
-        remember(sessionId, queue);
+        if (entry.items.length === 0) {
+          queues.delete(sessionId);
+        } else {
+          entry.rev = nextRev++;
+        }
+        scheduleSweep();
         return stagedStream(head.text);
       }),
-    'assistant-message: reply replacement',
+    'dsh-assistant-message: reply replacement',
   );
 }
 

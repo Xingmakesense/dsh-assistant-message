@@ -19,8 +19,14 @@ window.__ModuleLoader__.load({
     /** Authenticated Host route that holds the queues. */
     const ROUTE = '/api/local/assistant-message/pending';
 
-    /** How often the page re-reads its queue while it is on screen, in ms. */
+    /** How often the page re-reads a non-empty queue while visible, in ms. */
     const POLL_MS = 2500;
+
+    /** Minimum gap between foreground-restore syncs (focus / visibilitychange), in ms. */
+    const MIN_SYNC_GAP_MS = 500;
+
+    /** Maximum length of a row's native title tooltip to avoid large DOM attributes. */
+    const TITLE_MAX = 500;
 
     /** Copy, keyed by interface language. */
     const STRINGS = {
@@ -217,10 +223,41 @@ window.__ModuleLoader__.load({
       },
     };
 
-    /** Shorten one staged text for a list row. */
+    /** Shorten one staged text for a list row in O(max) time without scanning huge strings. */
     function preview(text, max = 46) {
-      const oneLine = String(text).replace(/\s+/g, ' ').trim();
-      return oneLine.length > max ? `${oneLine.slice(0, max)}...` : oneLine;
+      const raw = String(text);
+      let out = '';
+      let pendingSpace = false;
+      for (let i = 0; i < raw.length; i += 1) {
+        const ch = raw[i];
+        if (/\s/.test(ch)) {
+          if (out.length > 0) pendingSpace = true;
+          continue;
+        }
+        if (pendingSpace) {
+          if (out.length >= max) return `${out}...`;
+          out += ' ';
+          pendingSpace = false;
+        }
+        if (out.length >= max) return `${out}...`;
+        out += ch;
+      }
+      return out;
+    }
+
+    /** Truncate tooltip text so very large staged replies do not bloat DOM attributes. */
+    function tooltip(text) {
+      const value = String(text);
+      return value.length > TITLE_MAX ? `${value.slice(0, TITLE_MAX)}...` : value;
+    }
+
+    /** Structural equality for queue snapshots so unchanged polls skip re-renders. */
+    function sameQueue(prev, next) {
+      if (prev.length !== next.length) return false;
+      for (let i = 0; i < prev.length; i += 1) {
+        if (prev[i].at !== next[i].at || prev[i].text !== next[i].text) return false;
+      }
+      return true;
     }
 
     /**
@@ -228,50 +265,168 @@ window.__ModuleLoader__.load({
      * @param props - tab props; `scope.sessionId` selects the Session to answer.
      * @returns The page element.
      */
-    function AiVoicePage(props) {
+    function AssistantMessagePage(props) {
       const [text, setText] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       const [note, setNote] = React.useState('');
       const [queue, setQueue] = React.useState([]);
       const inputRef = React.useRef(null);
+      const mountedRef = React.useRef(true);
+      const sessionIdRef = React.useRef('');
+      const etagRef = React.useRef('');
+      const lastSyncRef = React.useRef(0);
+      const inFlightRef = React.useRef(null);
+      const mutationSeqRef = React.useRef(0);
 
       const sessionId = typeof props?.scope?.sessionId === 'string' ? props.scope.sessionId : '';
       const visible = props?.visible !== false;
+      const hasQueued = queue.length > 0;
       const copy = strings();
+      sessionIdRef.current = sessionId;
 
-      // Keep the queue in step with the Host: once on arrival, then on a light
-      // interval while the page is the one on screen — the Host consumes the
-      // head of the queue whenever a turn runs, so a stale list would lie.
       React.useEffect(() => {
-        if (sessionId === '') return undefined;
-        let live = true;
-        const load = () => {
-          fetch(`${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, {
-            credentials: 'include',
-            cache: 'no-store',
-          })
-            .then((response) => (response.ok ? response.json() : null))
-            .then((body) => {
-              if (!live || body?.ok !== true) return;
-              if (Array.isArray(body.queue)) setQueue(body.queue);
-            })
-            .catch(() => {});
-        };
-        load();
-        if (!visible) {
-          return () => {
-            live = false;
-          };
-        }
-        const timer = setInterval(() => {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-          load();
-        }, POLL_MS);
+        mountedRef.current = true;
         return () => {
-          live = false;
-          clearInterval(timer);
+          mountedRef.current = false;
+        };
+      }, []);
+
+      const applyQueue = (nextQueue) => {
+        setQueue((prev) => (sameQueue(prev, nextQueue) ? prev : nextQueue));
+      };
+
+      const syncQueue = (targetSession, externalController) => {
+        if (inFlightRef.current !== null && inFlightRef.current.sessionId === targetSession) {
+          return Promise.resolve();
+        }
+        if (inFlightRef.current !== null) {
+          inFlightRef.current.controller?.abort();
+        }
+        const controller = externalController
+          ?? (typeof AbortController === 'function' ? new AbortController() : null);
+        const token = { sessionId: targetSession, controller };
+        const startSeq = mutationSeqRef.current;
+        inFlightRef.current = token;
+        lastSyncRef.current = Date.now();
+        const headers = etagRef.current ? { 'if-none-match': etagRef.current } : undefined;
+        return fetch(`${ROUTE}?sessionId=${encodeURIComponent(targetSession)}`, {
+          credentials: 'include',
+          cache: 'no-store',
+          headers,
+          signal: controller?.signal,
+        })
+          .then((response) => {
+            if (response.status === 304) return null;
+            if (mutationSeqRef.current !== startSeq) return null;
+            const nextEtag = response.headers?.get?.('etag');
+            if (nextEtag) etagRef.current = nextEtag;
+            return response.ok ? response.json() : null;
+          })
+          .then((body) => {
+            if (!mountedRef.current || sessionIdRef.current !== targetSession) return;
+            if (mutationSeqRef.current !== startSeq) return;
+            if (body?.ok === true && Array.isArray(body.queue)) applyQueue(body.queue);
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (inFlightRef.current === token) inFlightRef.current = null;
+          });
+      };
+
+      // Sync once on session/visibility entry and when returning to foreground.
+      // Hidden tabs and empty sessions perform zero background work.
+      React.useEffect(() => {
+        etagRef.current = '';
+        if (sessionId === '') {
+          applyQueue([]);
+          return undefined;
+        }
+        if (!visible) return undefined;
+
+        let controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const runSync = (force) => {
+          if (!force && Date.now() - lastSyncRef.current < MIN_SYNC_GAP_MS) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          if (controller !== null && controller.signal.aborted) {
+            controller = new AbortController();
+          }
+          void syncQueue(sessionId, controller);
+        };
+
+        runSync(true);
+
+        const onVisibility = () => {
+          if (document.visibilityState === 'visible') runSync(false);
+        };
+        const onFocus = () => runSync(false);
+
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibility);
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('focus', onFocus);
+        }
+        return () => {
+          controller?.abort();
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisibility);
+          }
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('focus', onFocus);
+          }
         };
       }, [sessionId, visible]);
+
+      // Adaptive polling: only run timers while the page is visible AND at least
+      // one reply is queued waiting to be consumed. Completely idle when empty or
+      // when the browser tab is hidden.
+      React.useEffect(() => {
+        if (sessionId === '' || !visible || !hasQueued) return undefined;
+        let active = true;
+        let timer = null;
+        let controller = null;
+
+        const stop = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          controller?.abort();
+          controller = null;
+        };
+
+        const schedule = () => {
+          if (!active || timer !== null) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          timer = setTimeout(() => {
+            timer = null;
+            if (!active) return;
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            controller = typeof AbortController === 'function' ? new AbortController() : null;
+            syncQueue(sessionId, controller).finally(() => {
+              controller = null;
+              schedule();
+            });
+          }, POLL_MS);
+        };
+
+        const onVisibility = () => {
+          if (document.visibilityState === 'hidden') stop();
+          else schedule();
+        };
+
+        schedule();
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibility);
+        }
+        return () => {
+          active = false;
+          stop();
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisibility);
+          }
+        };
+      }, [sessionId, visible, hasQueued]);
 
       // Focus the editor once, when the page is actually shown.
       React.useEffect(() => {
@@ -289,6 +444,9 @@ window.__ModuleLoader__.load({
           setNote(copy.noSession);
           return;
         }
+        const targetSession = sessionId;
+        mutationSeqRef.current += 1;
+        inFlightRef.current?.controller?.abort();
         setBusy(true);
         setNote('');
         try {
@@ -296,52 +454,72 @@ window.__ModuleLoader__.load({
             method: 'POST',
             credentials: 'include',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, text }),
+            body: JSON.stringify({ sessionId: targetSession, text }),
           });
+          const nextEtag = response.headers?.get?.('etag');
           const body = await response.json().catch(() => ({}));
+          if (!mountedRef.current) return;
           if (body?.ok === true) {
-            if (Array.isArray(body.queue)) setQueue(body.queue);
+            if (sessionIdRef.current === targetSession) {
+              etagRef.current = nextEtag || '';
+              if (Array.isArray(body.queue)) applyQueue(body.queue);
+            }
             setText('');
             setNote('');
             return;
           }
           setNote(copy.failed);
         } catch {
-          setNote(copy.failed);
+          if (mountedRef.current) setNote(copy.failed);
         } finally {
-          setBusy(false);
+          if (mountedRef.current) setBusy(false);
         }
       };
 
       const removeAt = async (index) => {
         if (sessionId === '') return;
+        const targetSession = sessionId;
+        mutationSeqRef.current += 1;
+        inFlightRef.current?.controller?.abort();
         try {
           const response = await fetch(ROUTE, {
             method: 'POST',
             credentials: 'include',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, action: 'remove', index }),
+            body: JSON.stringify({ sessionId: targetSession, action: 'remove', index }),
           });
+          const nextEtag = response.headers?.get?.('etag');
           const body = await response.json().catch(() => ({}));
-          if (Array.isArray(body?.queue)) setQueue(body.queue);
+          if (!mountedRef.current || sessionIdRef.current !== targetSession) return;
+          etagRef.current = nextEtag || '';
+          if (Array.isArray(body?.queue)) applyQueue(body.queue);
         } catch {
-          // Best effort: the next poll re-reads the queue anyway.
+          // Best effort: the next sync re-reads the queue anyway.
         }
       };
 
       const clearAll = async () => {
         if (sessionId === '') return;
+        const targetSession = sessionId;
+        mutationSeqRef.current += 1;
+        inFlightRef.current?.controller?.abort();
         try {
           const response = await fetch(ROUTE, {
             method: 'POST',
             credentials: 'include',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, action: 'clear' }),
+            body: JSON.stringify({ sessionId: targetSession, action: 'clear' }),
           });
+          const nextEtag = response.headers?.get?.('etag');
           const body = await response.json().catch(() => ({}));
-          setQueue(Array.isArray(body?.queue) ? body.queue : []);
+          if (!mountedRef.current || sessionIdRef.current !== targetSession) return;
+          etagRef.current = nextEtag || '';
+          applyQueue(Array.isArray(body?.queue) ? body.queue : []);
         } catch {
-          setQueue([]);
+          if (mountedRef.current && sessionIdRef.current === targetSession) {
+            etagRef.current = '';
+            applyQueue([]);
+          }
         }
       };
 
@@ -404,7 +582,7 @@ window.__ModuleLoader__.load({
                 'div',
                 { key: `${index}:${item.at}`, style: styles.item },
                 h('span', { style: styles.itemIndex }, String(index + 1)),
-                h('span', { style: styles.itemText, title: item.text ?? '' }, preview(item.text ?? '')),
+                h('span', { style: styles.itemText, title: tooltip(item.text ?? '') }, preview(item.text ?? '')),
                 index === 0 ? h('span', { style: styles.itemNext }, copy.next) : null,
                 h(
                   'button',
@@ -442,9 +620,9 @@ window.__ModuleLoader__.load({
               ),
               order: 300,
               single: true,
-              component: AiVoicePage,
+              component: AssistantMessagePage,
             }),
-          'assistant-message: sidebar page',
+          'dsh-assistant-message: sidebar page',
         );
       },
     };
